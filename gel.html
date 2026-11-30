@@ -47826,18 +47826,53 @@
       return true;
     }
 
+    function isGelShippingCostRow(row) {
+      return String(row?.[49] ?? "").toLowerCase().includes("versandkosten");
+    }
+
+    function getGelTwoPersonOrders(rows) {
+      const orders = new Set();
+      for (const row of rows) {
+        if (!isGelShippingCostRow(row)) continue;
+
+        const order = String(row[0] ?? "").trim();
+        const amount = String(row[50] ?? "").replace(/\s/g, "");
+        const normalizedAmount = amount.includes(",")
+          ? amount.replace(/\./g, "").replace(",", ".")
+          : amount;
+        const price = Number(normalizedAmount);
+        if (order && Number.isFinite(price) && price > 0) {
+          orders.add(order);
+        }
+      }
+      return orders;
+    }
+
+    function normalizeGelPhone(value) {
+      const text = String(value ?? "").trim();
+      if (!/^\+?[\d\s()./-]+$/.test(text)) return "";
+
+      const digits = text.replace(/\D/g, "");
+      if (!/[1-9]/.test(digits) || digits.length < 4) return "";
+      if (text.startsWith("+")) return "00" + digits;
+      return digits.startsWith("0") ? digits : "0" + digits;
+    }
+
     function readFile(file) {
       const reader = new FileReader();
       const isCSV = /\.csv$/i.test(file.name);
 
       reader.onload = function (e) {
         const result = e.target.result;
-        const workbook = XLSX.read(result, { type: isCSV ? "string" : "binary" });
+        const workbook = XLSX.read(result, { type: isCSV ? "string" : "binary", raw: isCSV });
         const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+        const sheetStartRow = firstSheet["!ref"] ? XLSX.utils.decode_range(firstSheet["!ref"]).s.r : 0;
         const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, raw: false, defval: "" });
 
         data = [];
         if (rows.length < 2) return;
+
+        const twoPersonOrders = getGelTwoPersonOrders(rows.slice(1));
 
         for (let i = 1; i < rows.length; i++) {
           const row = rows[i];
@@ -47845,7 +47880,7 @@
 
           // OrderItem.orderItemName (Spalte 49)
           const itemNameRaw = row[49] ? String(row[49]) : "";
-          if (itemNameRaw.toLowerCase().includes("versandkosten")) continue;
+          if (isGelShippingCostRow(row)) continue;
           // Bundle-Bestandteile werden von Plenty mit "[-]" markiert.
           // In der GEL-Tabelle erscheint nur der zugehörige [BUNDLE]-Hauptartikel.
           if (/^\s*\[-\]/.test(itemNameRaw)) continue;
@@ -47857,7 +47892,7 @@
           // Artikelnummer aus Spalte "Artikel" (Index 1)
           const artikelnummer = row[1] ? String(row[1]).trim() : "";
 
-          const auftrag = row[0] ? String(row[0]) : "";
+          const auftrag = String(row[0] ?? "").trim();
           const vorname = row[11] ? String(row[11]) : "";
           const nachname = row[12] ? String(row[12]) : "";
           const name = (vorname + " " + nachname).trim();
@@ -47878,12 +47913,10 @@
           const plzort = (plz + " " + ort).trim();
           const plzChoices = plzOrtNorm.choices; // null oder Array
 
-          // Rufnummer aus Export-Spalte AC (Index 28), mit führender 0
-          let telefonRaw = row[28] ? String(row[28]).trim() : "";
-          let telefon = telefonRaw;
-          if (telefon && !telefon.startsWith("0")) {
-            telefon = "0" + telefon;
-          }
+          // Den Zellwert aus AC lesen, da Excel die Anzeige als Exponentialzahl formatieren kann.
+          const phoneAddress = XLSX.utils.encode_cell({ r: sheetStartRow + i, c: 28 });
+          const rawPhone = firstSheet[phoneAddress]?.v ?? row[28];
+          const telefon = normalizeGelPhone(rawPhone) || String(rawPhone ?? "").trim();
 
           const email = row[42] ? String(row[42]) : "";
 
@@ -47970,7 +48003,7 @@
             isPalletized,
             herdset: isHerdset,
             swap: false,
-            swap2Mann: false,
+            swap2Mann: twoPersonOrders.has(auftrag),
             overweight
           });
         }
@@ -48093,6 +48126,9 @@
           <td>
             <input type="text" value="${item.name}" class="edit-input" style="width:180px;"
               onchange="updateField(${idx}, 'name', this.value)">
+            <input type="tel" value="${escapeGelAttr(item.telefon)}" class="edit-input"
+              aria-label="Telefonnummer" placeholder="Telefonnummer" autocomplete="off"
+              onchange="updateField(${idx}, 'telefon', this.value)">
           </td>
           <td>
             <input type="text" value="${item.ename2 || ""}" class="edit-input"
@@ -48347,6 +48383,15 @@
 
     document.getElementById("download").onclick = () => {
 
+      const invalidPhoneOrders = [...new Set(data
+        .filter(item => !normalizeGelPhone(item.telefon))
+        .map(item => item.auftrag))];
+      if (invalidPhoneOrders.length) {
+        alert("CSV-Export abgebrochen. Bitte die vollständige Telefonnummer im Feld unter dem Kundennamen eintragen. Betroffene Aufträge: " +
+          invalidPhoneOrders.join(", "));
+        return;
+      }
+
       // Validierung: Warenwert (priceGrossCents) muss bei ALLEN Sendungen > 0 sein
       const missingInsurance = data.some(it => {
         const cents = parseInt(it.priceGrossCents || "0", 10) || 0;
@@ -48386,21 +48431,22 @@
       const gelCustomerNumber = window.getGelCustomerNumber ? window.getGelCustomerNumber() : fixed.AUFNR;
 
       data.forEach(item => {
+        const telefon = normalizeGelPhone(item.telefon);
         const selectedTarifChoice = getSelectedTarifChoice(item);
         const exportTarifCode = getExportTarifCode(item);
         const column19Value = item.swap2Mann
           ? (selectedTarifChoice === "P2" ? "DP" : "DO")
           : exportTarifCode;
-        const podkzValue = item.swap2Mann ? "ASVX" : ((item.swap ? "AS" : "A") + "V");
-        const column35Value = item.swap2Mann ? item.telefon : item.email;
+        const podkzValue = item.swap && !item.swap2Mann ? "ASV" : "AV";
+        const column35Value = item.swap2Mann ? telefon : item.email;
         const wgColumn38Value = item.swap2Mann ? "0" : "21";
         const swap2MannColumn39Value = item.swap2Mann ? "1" : "";
 
         let infoText;
         if (item.herdset) {
-          infoText = item.telefon + " - Herdset";
+          infoText = telefon + " - Herdset";
         } else {
-          infoText = item.telefon + " - Haushaltsgerät";
+          infoText = telefon + " - Haushaltsgerät";
         }
 
         const row = [
@@ -48431,7 +48477,7 @@
           fixed.FRANKATUR,                          // 24 FRANKATUR
           infoText,                                 // 25 INFO (Spalte Z)
           "",                                       // 26 AA leer
-          item.telefon,                             // 27 AB Rufnummer
+          telefon,                                  // 27 AB Rufnummer
           (item.priceGrossCents || "0"),            // 28 AC VALWERT (Warenwert in Cent)
           "", "", "", "", "",                       // 29–33
           column35Value,                            // 34 / Spalte 35 IODEMAIL
